@@ -1,0 +1,52 @@
+{
+  "ds_balance_check": {
+    "total_rows": 14620,
+    "category_counts": {
+      "Lampu": 3655,
+      "Kabel": 1462,
+      "Saklar": 1462,
+      "Baterai": 1462,
+      "Stop Kontak": 1462,
+      "Steker": 1462,
+      "MCB": 731,
+      "Solder": 731,
+      "Antenna": 731,
+      "Fitting Lampu": 731,
+      "Remote": 731
+    },
+    "min_class_count": 731,
+    "max_class_count": 3655,
+    "imbalance_ratio": 5.0,
+    "handling_note": "Kategori Lampu mendominasi (5 SKU vs 1-2 SKU pada kategori lain). Ditangani dengan stratified sampling dan augmentasi template per SKU agar 20 produk terwakili merata."
+  },
+  "before_balancing_counts": {
+    "transaction": 140,
+    "catalog_qa": 120,
+    "out_of_scope": 15,
+    "unknown": 12
+  },
+  "after_balancing_counts": {
+    "transaction": 469,
+    "catalog_qa": 402,
+    "out_of_scope": 469,
+    "unknown": 469
+  },
+  "test_size": 362,
+  "models": [
+    {
+      "model_name": "TF-IDF (1-gram) + MultinomialNB",
+      "accuracy": 0.9945,
+      "precision_macro": 0.9948,
+      "recall_macro": 0.9947,
+      "f1_macro": 0.9947
+    },
+    {
+      "model_name": "TF-IDF (1-2 gram) + LogisticRegression (Tuned)",
+      "accuracy": 1.0,
+      "precision_macro": 1.0,
+      "recall_macro": 1.0,
+      "f1_macro": 1.0
+    }
+  ],
+  "selected_model": "TF-IDF (1-2 gram) + LogisticRegression (Tuned)"
+}

@@ -1,14 +1,39 @@
 from contextlib import asynccontextmanager
-from typing import Literal, Optional
-import re
+import json
+from pathlib import Path
+from typing import Any, Literal, Optional, cast
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+import joblib
 from pydantic import BaseModel, Field
 
+from src.intent_extractor import (
+    OUT_OF_SCOPE_KEYWORDS,
+    classify_intent,
+    extract_payment_method,
+    match_catalog_items,
+    sku_to_backend_product_id,
+)
 from src.preprocess import CATALOG_OUTPUT_PATH, build_product_catalog, normalize_text
-import json
+
+SENTIMENT_MODEL_PATH = Path(__file__).resolve().parents[1] / "models" / "sentiment_classifier.joblib"
 
 CATALOG_CACHE: list[dict] = []
+SENTIMENT_MODEL: Any = None
+
+
+def _get_sentiment_model() -> Any:
+    global SENTIMENT_MODEL
+    if SENTIMENT_MODEL is not None:
+        return SENTIMENT_MODEL
+    if not SENTIMENT_MODEL_PATH.exists():
+        raise HTTPException(
+            status_code=503,
+            detail="Model sentimen belum dilatih. Jalankan `python -m src.train_models` terlebih dahulu.",
+        )
+    SENTIMENT_MODEL = joblib.load(SENTIMENT_MODEL_PATH)
+    return SENTIMENT_MODEL
 
 
 @asynccontextmanager
@@ -24,8 +49,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Toko Listrik Bina Harja - AI Service (A26-CS300)",
-    version="0.1.0",
-    description="REST API layanan Smart Text-to-Transaction dan Asisten Katalog Alat Listrik.",
+    version="0.2.1",
+    description="REST API layanan Smart Text-to-Transaction, Guardrails, Asisten Katalog, dan Analisis Sentimen Alat Listrik.",
     lifespan=lifespan,
 )
 
@@ -44,19 +69,26 @@ class StoreContext(BaseModel):
 
 
 class ParseTransactionRequest(BaseModel):
-    raw_text: str = Field(..., min_length=1, examples=["jual 2 Philip LED 3W dan 5 Broco Plafon, bayar QRIS"])
+    raw_text: str = Field(
+        ...,
+        min_length=1,
+        examples=["jual 2 Philip LED 3W dan 5 Broco Plafon, bayar QRIS"],
+    )
     store_context: Optional[StoreContext] = Field(default_factory=StoreContext)
 
 
 class ParsedItem(BaseModel):
     raw_item_text: str
-    product_id: str
+    product_id: int
+    sku: str
     canonical_product_name: str
     category: str
     quantity: Optional[int]
     unit_price: int
     subtotal: Optional[int]
     confidence: float
+    needs_review: bool = False
+    warning_message: Optional[str] = None
 
 
 class TransactionData(BaseModel):
@@ -76,11 +108,64 @@ class ParseTransactionResponse(BaseModel):
     fallback_to_manual: bool = False
 
 
+class CatalogAskRequest(BaseModel):
+    question: str = Field(
+        ...,
+        min_length=1,
+        examples=["Ada lampu LED apa saja dan berapa harganya?"],
+    )
+
+
+class CatalogAskResponse(BaseModel):
+    status: Literal["answered", "out_of_scope"]
+    answer: str
+    matched_products: list[dict] = []
+    fallback_to_manual: bool = False
+
+
+class SentimentRequest(BaseModel):
+    review_text: str = Field(
+        ...,
+        min_length=2,
+        examples=["Lampu LED terang banget dan pelayanan kasir ramah"],
+        description="Teks ulasan atau masukan pelanggan",
+    )
+
+
+class SentimentResponse(BaseModel):
+    status: Literal["analyzed"]
+    review_text: str
+    sentiment: Literal["positif", "negatif"]
+    confidence: float
+
+
+def _retrieve_catalog_context(clean_question: str, top_k: int = 5) -> list[dict]:
+    tokens = [t for t in clean_question.split() if len(t) > 1]
+    scored: list[tuple[int, dict]] = []
+    for product in CATALOG_CACHE:
+        haystack = " ".join(
+            [
+                normalize_text(product.get("canonical_name", "")),
+                normalize_text(product.get("category", "")),
+                normalize_text(product.get("brand", "")),
+                normalize_text(product.get("product_type", "")),
+                " ".join(normalize_text(a) for a in product.get("aliases", [])),
+            ]
+        )
+        score = sum(1 for tok in tokens if tok in haystack)
+        if score > 0:
+            scored.append((score, product))
+
+    scored.sort(key=lambda x: (-x[0], sku_to_backend_product_id(x[1].get("product_id", ""))))
+    return [item[1] for item in scored[:top_k]]
+
+
 @app.get("/health")
 def health_check():
     return {
         "status": "ok",
         "service": "bina-harja-ai-service",
+        "version": "0.2.1",
         "catalog_items_loaded": len(CATALOG_CACHE),
     }
 
@@ -96,42 +181,10 @@ def parse_transaction(payload: ParseTransactionRequest):
     if not clean_text:
         raise HTTPException(status_code=400, detail="Input raw_text tidak boleh kosong.")
 
-    # Deteksi metode pembayaran sederhana untuk baseline v0.1
-    payment_method = None
-    if "qris" in clean_text:
-        payment_method = "QRIS"
-    elif "tunai" in clean_text or "cash" in clean_text:
-        payment_method = "Tunai"
+    matched_dicts = match_catalog_items(clean_text, CATALOG_CACHE)
+    intent = classify_intent(clean_text, len(matched_dicts))
 
-    # Pencocokan baseline ke 20 katalog kanonikal
-    matched_items: list[ParsedItem] = []
-    missing_fields: list[str] = []
-
-    for product in CATALOG_CACHE:
-        for alias in product["aliases"]:
-            if alias and alias in clean_text:
-                qty_match = re.search(rf"(\d+)\s+(?:pcs|unit|buah|meter|roll)?\s*{re.escape(alias)}", clean_text)
-                qty = int(qty_match.group(1)) if qty_match else None
-                subtotal = qty * product["price"] if qty is not None else None
-
-                if qty is None:
-                    missing_fields.append(f"items[{len(matched_items)}].quantity")
-
-                matched_items.append(
-                    ParsedItem(
-                        raw_item_text=f"{qty} {alias}".strip() if qty else alias,
-                        product_id=product["product_id"],
-                        canonical_product_name=product["canonical_name"],
-                        category=product["category"],
-                        quantity=qty,
-                        unit_price=product["price"],
-                        subtotal=subtotal,
-                        confidence=0.90 if qty is not None else 0.75,
-                    )
-                )
-                break
-
-    if not matched_items:
+    if intent == "out_of_scope" or not matched_dicts:
         return ParseTransactionResponse(
             status="out_of_scope",
             is_complete=False,
@@ -141,6 +194,21 @@ def parse_transaction(payload: ParseTransactionRequest):
             missing_fields=[],
             fallback_to_manual=True,
         )
+
+    allowed_methods = (
+        payload.store_context.allowed_payment_methods
+        if payload.store_context
+        else ["Tunai", "QRIS"]
+    )
+    payment_method = extract_payment_method(clean_text, allowed_methods)
+
+    matched_items: list[ParsedItem] = []
+    missing_fields: list[str] = []
+
+    for idx, item in enumerate(matched_dicts):
+        if item["quantity"] is None:
+            missing_fields.append(f"items[{idx}].quantity")
+        matched_items.append(ParsedItem(**item))
 
     if missing_fields:
         return ParseTransactionResponse(
@@ -158,11 +226,17 @@ def parse_transaction(payload: ParseTransactionRequest):
         )
 
     total_amount = sum(item.subtotal or 0 for item in matched_items)
+    has_review = any(item.needs_review for item in matched_items)
+
     return ParseTransactionResponse(
         status="parsed",
         is_complete=True,
         needs_confirmation=True,
-        message="Berhasil mengekstrak draf transaksi. Silakan periksa sebelum disimpan.",
+        message=(
+            "Draf transaksi berhasil diekstrak dengan catatan verifikasi pada beberapa item."
+            if has_review
+            else "Berhasil mengekstrak draf transaksi. Silakan periksa sebelum disimpan."
+        ),
         data=TransactionData(
             payment_method=payment_method,
             items=matched_items,
@@ -170,4 +244,57 @@ def parse_transaction(payload: ParseTransactionRequest):
         ),
         missing_fields=[],
         fallback_to_manual=False,
+    )
+
+
+@app.post("/api/v1/ai/ask-catalog", response_model=CatalogAskResponse)
+def ask_catalog(payload: CatalogAskRequest):
+    clean_q = normalize_text(payload.question)
+    if not clean_q:
+        raise HTTPException(status_code=400, detail="Pertanyaan tidak boleh kosong.")
+
+    if any(kw in clean_q for kw in OUT_OF_SCOPE_KEYWORDS):
+        return CatalogAskResponse(
+            status="out_of_scope",
+            answer="Maaf, saya hanya dapat membantu menjawab informasi katalog dan transaksi di Toko Listrik Bina Harja.",
+            matched_products=[],
+            fallback_to_manual=False,
+        )
+
+    matched = _retrieve_catalog_context(clean_q, top_k=5)
+    if not matched:
+        return CatalogAskResponse(
+            status="out_of_scope",
+            answer="Maaf, pertanyaan tersebut di luar konteks produk alat listrik Toko Listrik Bina Harja.",
+            matched_products=[],
+            fallback_to_manual=False,
+        )
+
+    ringkasan = "; ".join(
+        f"{p['canonical_name']} ({p['product_id']}, kategori {p['category']}, harga Rp{p['price']})"
+        for p in matched
+    )
+    return CatalogAskResponse(
+        status="answered",
+        answer=f"Informasi produk terkait di Toko Listrik Bina Harja: {ringkasan}.",
+        matched_products=matched,
+        fallback_to_manual=False,
+    )
+
+
+@app.post("/api/v1/ai/analyze-sentiment", response_model=SentimentResponse)
+def analyze_sentiment(payload: SentimentRequest):
+    clean_review = normalize_text(payload.review_text)
+    if not clean_review:
+        raise HTTPException(status_code=400, detail="Teks ulasan tidak boleh kosong.")
+
+    model = _get_sentiment_model()
+    pred = cast(Literal["positif", "negatif"], model.predict([clean_review])[0])
+    proba = float(max(model.predict_proba([clean_review])[0]))
+
+    return SentimentResponse(
+        status="analyzed",
+        review_text=payload.review_text,
+        sentiment=pred,
+        confidence=round(proba, 2),
     )

@@ -1,57 +1,220 @@
-# AI Service — Sistem Pencatatan Transaksi & Inventaris Pintar Toko Listrik Bina Harja (A26-CS300)
+# API Contract — AI Service (A26-CS300: Toko Listrik Bina Harja)
 
-Repositori/modul ini berisi layanan **Gen AI** dan *preprocessing* awal untuk proyek Capstone **Asah 2026** (ID Tim: `A26-CS300`) pada UMKM ritel **Toko Listrik Bina Harja**[cite: 2, 18, 23].
+Dokumen ini menyelaraskan format komunikasi layanan **AI Service (FastAPI)** dengan kesepakatan data tim dan kontrak API **Backend (Express.js)**, **Frontend (Vite/React)**, serta **Data Science** pada proyek **A26-CS300**.
 
-## Anggota Tim & Peran
-- **Gen AI (PJ Minggu 1 & Minggu 3):** Zayyana Maulida (`ae466b6x1823`)[cite: 2, 17]
-- **Gen AI (PJ Minggu 2):** Najib Alfa Rojaya (`ae466b6y1321`)[cite: 2, 17]
-- **Full-Stack (Express.js & Vite/React):** Tutur Pryambadha (`fs179b6y1739`)[cite: 2, 17]
-- **Data Science:** Az-Zahrawani (`ds466b6x0304`) & Muhammad Sidiq Fathurochman (`ds005b6y1268`)[cite: 2, 17]
+## 1. Informasi Dasar & Penyelarasan Rute
+- **AI Service Base URL (Lokal):** `http://127.0.0.1:8000`
+- **Swagger / OpenAPI Docs (AI Service):** `http://127.0.0.1:8000/docs`
+- **Backend Base URL (Lokal / Produksi):** `http://localhost:5000/api/v1` (proxy/integrasi ke `/ai/parse-transaction`, `/ai/ask-catalog`, dan `/ai/analyze-sentiment`)
+- **Format Request & Response:** `application/json` (UTF-8), seluruh *key* menggunakan `snake_case`.
 
-## Permasalahan & Peran Model AI
-Toko Listrik Bina Harja sebelumnya mencatat transaksi harian dan mutasi stok secara manual menggunakan buku catatan, sehingga memakan waktu, rawan salah hitung, dan menyulitkan pemantauan stok maupun perencanaan restok secara cepat[cite: 4, 17].
+## 2. Konvensi Pemetaan Produk & Batas Cakupan Data
+- Pemetaan produk memakai 20 SKU kanonikal: `sku` (`P0001`–`P0020`) dan `product_id` bertipe `integer` (`1–20`) sesuai urutan *seeding* database Backend dan keluaran pasca-pemrosesan Data Science.
+- Nilai uang dan kuantitas menggunakan bilangan bulat (`integer`) tanpa pemisah ribuan/simbol mata uang.
+- Field khusus ekstraksi/operasional AI (`raw_text`, `payment_method`, `confidence`, `needs_review`, `warning_message`) dikelola oleh AI Service / Backend dan tidak dicampur ke dalam JSON keluaran pasca-pemrosesan Data Science.
+- Mutasi stok persisten, pencatatan transaksi final, dan validasi stok tidak minus ditangani oleh **Backend (Express.js)** setelah konfirmasi pengguna.
+- Saat *input* kurang lengkap (`incomplete`), *out of scope* (`out_of_scope`), atau layanan AI mengalami gangguan/latensi/batas kuota, respons menyertakan `fallback_to_manual: true` agar kasir dapat memakai form manual.
 
-Peran modul **AI** dalam solusi ini meliputi:
-1. **Smart Text-to-Transaction:** Mengekstrak entitas transaksi (produk alat listrik kanonikal, `product_id`, kuantitas, harga satuan/subtotal, dan metode pembayaran seperti `Tunai` atau `QRIS`) dari teks catatan kasir tidak terstruktur agar tampil sebagai draf yang diperiksa sebelum disimpan.
-2. **Penanganan Input Kurang Lengkap & Out-of-Scope Guardrails:** Mendeteksi input transaksi yang kurang lengkap (misalnya nama barang tanpa jumlah) agar dilengkapi pengguna, serta menolak secara sopan input atau pertanyaan yang berada di luar konteks usaha toko listrik[cite: 6, 13, 15, 17].
-3. **Asisten Katalog & Integrasi Lanjutan (Minggu 3):** Menyediakan fitur tanya jawab katalog/produk berbasis RAG, *prompt* terstruktur, penanganan *fallback* saat kuota API/latensi bermasalah, serta dokumentasi Swagger/OpenAPI[cite: 13, 17].
+## 3. Endpoint AI Service
 
-## Sumber Data & Katalog Produk
-Data yang digunakan pada tahap pengembangan ini merupakan **dataset baseline/simulasi** (bukan data transaksi riil milik UMKM) untuk menjaga privasi dan mengatasi ketiadaan catatan digital historis UMKM[cite: 4, 8, 18]:
-- **Dataset Rujukan Publik (Kaggle):** [Retail Store Inventory Forecasting Dataset](https://www.kaggle.com/datasets/anirudhchauhan/retail-store-inventory-forecasting-dataset/data) — disaring ke satu toko (`Store ID = S001`) dengan 731 hari pencatatan (`2022-01-01` s.d. `2024-01-01`) dan atribut eksternal lintas-cabang yang tidak relevan dikeluarkan[cite: 18].
-- **Daftar Produk UMKM (20 SKU):** Master katalog 20 produk alat listrik (`P0001`–`P0020`) meliputi kategori *Lampu*, *Kabel*, *Saklar*, *MCB*, *Solder*, *Baterai*, *Stop Kontak*, *Steker*, *Antenna*, *Fitting Lampu*, dan *Remote* beserta `Product Name`, `Brand`, `Product Type`, `Category`, `Purchase Price`, dan `Price`[cite: 18].
-- **Dataset Gabungan (`bina_harja_dataset.csv`):** Hasil penggabungan (*left join* berdasarkan `Product ID`) yang disiapkan bersama tim Data Science sebanyak **14.620 baris** dan **13 kolom** sebagai kontrak skema awal sebelum digantikan data riil UMKM pada tahap produksi[cite: 18].
+### 3.1 `GET /health`
+Memeriksa status aktif layanan AI dan jumlah item katalog yang termuat.
 
-## Struktur Folder
-```text
-capstone-project/
-├── data/
-│   ├── bina_harja_dataset.csv
-│   └── processed/
-│       └── catalog_master.json
-├── src/
-│   ├── preprocess.py
-│   └── main.py
-├── requirements.txt
-├── API_CONTRACT.md
-└── README.md
+**Response (`200 OK`):**
+```json
+{
+  "status": "ok",
+  "service": "bina-harja-ai-service",
+  "version": "0.2.1",
+  "catalog_items_loaded": 20
+}
+
 ```
 
-## Cara Menjalankan di Lokal
-1. Aktifkan *virtual environment*:
-   ```powershell
-   .\venv\Scripts\Activate.ps1
-   ```[cite: 20, 21]
-2. Instal dependensi:
-   ```powershell
-   pip install -r requirements.txt
-   ```[cite: 21]
-3. Jalankan *preprocessing* katalog awal:
-   ```powershell
-   python src\preprocess.py
-   ```[cite: 22, 23]
-4. Jalankan server FastAPI lokal:
-   ```powershell
-   uvicorn src.main:app --reload --port 8000
-   ```[cite: 23]
-5. Buka dokumentasi Swagger interaktif di `http://127.0.0.1:8000/docs`[cite: 23].
+### 3.2 `GET /api/v1/ai/catalog`
+
+Mengambil daftar 20 produk kanonikal (`P0001`–`P0020`) beserta harga, kategori, merek, dan *aliases* dari `catalog_master.json`.
+
+**Response (`200 OK`):**
+
+```json
+{
+  "total": 20,
+  "items": [
+    {
+      "product_id": "P0001",
+      "canonical_name": "Philip LED 3W",
+      "category": "Lampu",
+      "brand": "Philip",
+      "product_type": "LED 3W",
+      "price": 32500,
+      "aliases": ["philip led 3w", "lampu led 3w", "led 3w"]
+    }
+  ]
+}
+
+```
+
+### 3.3 `POST /api/v1/ai/parse-transaction`
+
+Mengekstrak teks catatan kasir menjadi draf transaksi terstruktur, mendeteksi kuantitas yang belum lengkap (`incomplete`), atau menolak input di luar konteks usaha (`out_of_scope`).
+
+**Request Body (`application/json`):**
+
+```json
+{
+  "raw_text": "jual 2 Philip LED 3W dan 5 Broco Plafon, bayar QRIS",
+  "store_context": {
+    "merchant_name": "Toko Listrik Bina Harja",
+    "allowed_payment_methods": ["Tunai", "QRIS"]
+  }
+}
+
+```
+
+**Aturan Field & Flag Penting:**
+
+* `product_id`: `integer` (`1–20`) untuk konsumsi langsung Backend / database.
+* `sku`: `string` (`P0001–P0020`) sesuai katalog kanonikal.
+* `confidence`: `number` (`0.0–1.0`); jika `< 0.80`, maka `needs_review: true` dan `warning_message` diisi peringatan verifikasi kasir.
+* `total_amount`: `integer` penjumlahan `subtotal` seluruh item jika semua `quantity` valid; bernilai `null` jika ada item dengan `quantity: null` (`status: "incomplete"`).
+
+**Response — Berhasil & Lengkap (`200 OK`, `status: "parsed"`):**
+
+```json
+{
+  "status": "parsed",
+  "is_complete": true,
+  "needs_confirmation": true,
+  "message": "Berhasil mengekstrak draf transaksi. Silakan periksa sebelum disimpan.",
+  "data": {
+    "transaction_type": "sale",
+    "payment_method": "QRIS",
+    "items": [
+      {
+        "raw_item_text": "2 philip led 3w",
+        "product_id": 1,
+        "sku": "P0001",
+        "canonical_product_name": "Philip LED 3W",
+        "category": "Lampu",
+        "quantity": 2,
+        "unit_price": 32500,
+        "subtotal": 65000,
+        "confidence": 0.92,
+        "needs_review": false,
+        "warning_message": null
+      }
+    ],
+    "total_amount": 65000
+  },
+  "missing_fields": [],
+  "fallback_to_manual": false
+}
+
+```
+
+**Response — Informasi Kurang Lengkap (`200 OK`, `status: "incomplete"`):**
+
+```json
+{
+  "status": "incomplete",
+  "is_complete": false,
+  "needs_confirmation": true,
+  "message": "Jumlah barang belum lengkap. Mohon lengkapi kuantitas sebelum transaksi disimpan.",
+  "data": {
+    "transaction_type": "sale",
+    "payment_method": "Tunai",
+    "items": [
+      {
+        "raw_item_text": "saklar tanam",
+        "product_id": 8,
+        "sku": "P0008",
+        "canonical_product_name": "Bright-G Saklar Tanam 1",
+        "category": "Saklar",
+        "quantity": null,
+        "unit_price": 10000,
+        "subtotal": null,
+        "confidence": 0.65,
+        "needs_review": true,
+        "warning_message": "Perlu verifikasi kasir: kecocokan nama produk atau jumlah di bawah ambang batas 0.80."
+      }
+    ],
+    "total_amount": null
+  },
+  "missing_fields": ["items[0].quantity"],
+  "fallback_to_manual": true
+}
+
+```
+
+**Response — Di Luar Konteks Usaha (`200 OK`, `status: "out_of_scope"`):**
+
+```json
+{
+  "status": "out_of_scope",
+  "is_complete": false,
+  "needs_confirmation": false,
+  "message": "Maaf, produk tidak dikenali dalam katalog Toko Listrik Bina Harja atau input di luar konteks transaksi.",
+  "data": null,
+  "missing_fields": [],
+  "fallback_to_manual": true
+}
+
+```
+
+### 3.4 `POST /api/v1/ai/ask-catalog`
+
+Menjawab pertanyaan seputar katalog, kategori, merek, dan harga produk berdasarkan `catalog_master.json`.
+
+**Request Body (`application/json`):**
+
+```json
+{
+  "question": "Ada lampu LED apa saja dan berapa harganya?"
+}
+
+```
+
+**Response (`200 OK`):**
+
+```json
+{
+  "status": "answered",
+  "answer": "Informasi produk terkait di Toko Listrik Bina Harja: Philip LED 3W (P0001, kategori Lampu, harga Rp32500); Philip ESSENTIAL 14W (P0002, kategori Lampu, harga Rp65000).",
+  "matched_products": [],
+  "fallback_to_manual": false
+}
+
+```
+
+### 3.5 `POST /api/v1/ai/analyze-sentiment`
+
+Mengklasifikasikan sentimen ulasan atau masukan pelanggan ke dalam 2 kelas (`"positif"` atau `"negatif"`) menggunakan model `sentiment_classifier.joblib`.
+
+**Request Body (`application/json`):**
+
+```json
+{
+  "review_text": "Lampu LED terang banget dan pelayanan kasir ramah"
+}
+
+```
+
+**Response (`200 OK`):**
+
+```json
+{
+  "status": "analyzed",
+  "review_text": "Lampu LED terang banget dan pelayanan kasir ramah",
+  "sentiment": "positif",
+  "confidence": 0.61
+}
+
+```
+
+## 4. Status HTTP & Penanganan Error / Fallback
+
+* `200 OK`: Permintaan diproses dengan status domain (`parsed`, `incomplete`, `out_of_scope`, `answered`, atau `analyzed`).
+* `400 Bad Request` / `422 Unprocessable Entity`: Input kosong/tidak valid atau gagal validasi skema.
+* `503 Service Unavailable`: Artefak model (seperti `sentiment_classifier.joblib`) belum tersedia/belum dilatih; layanan tidak mengembalikan data palsu.
+* `429 Too Many Requests` / `500` / `502`: Gangguan layanan AI atau batas kuota; Backend/Frontend mengarahkan pengguna ke form manual (`fallback_to_manual: true`).
