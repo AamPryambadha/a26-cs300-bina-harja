@@ -13,14 +13,15 @@ from src.intent_extractor import (
     classify_intent,
     extract_payment_method,
     match_catalog_items,
-    sku_to_backend_product_id,
 )
 from src.preprocess import CATALOG_OUTPUT_PATH, build_product_catalog, normalize_text
+from src.rag_engine import CatalogRAGEngine
 
 SENTIMENT_MODEL_PATH = Path(__file__).resolve().parents[1] / "models" / "sentiment_classifier.joblib"
 
 CATALOG_CACHE: list[dict] = []
 SENTIMENT_MODEL: Any = None
+RAG_ENGINE: Optional[CatalogRAGEngine] = None
 
 
 def _get_sentiment_model() -> Any:
@@ -36,21 +37,33 @@ def _get_sentiment_model() -> Any:
     return SENTIMENT_MODEL
 
 
+def _get_rag_engine() -> CatalogRAGEngine:
+    global RAG_ENGINE
+    if RAG_ENGINE is not None:
+        return RAG_ENGINE
+    catalog_file = CATALOG_OUTPUT_PATH if CATALOG_OUTPUT_PATH.exists() else Path("data/processed/catalog_master.json")
+    RAG_ENGINE = CatalogRAGEngine(catalog_path=catalog_file)
+    return RAG_ENGINE
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global CATALOG_CACHE
+    global CATALOG_CACHE, RAG_ENGINE
     if not CATALOG_OUTPUT_PATH.exists():
         CATALOG_CACHE = build_product_catalog()
     else:
         with open(CATALOG_OUTPUT_PATH, "r", encoding="utf-8") as f:
             CATALOG_CACHE = json.load(f)
+    RAG_ENGINE = CatalogRAGEngine(
+        catalog_path=CATALOG_OUTPUT_PATH if CATALOG_OUTPUT_PATH.exists() else Path("data/processed/catalog_master.json")
+    )
     yield
 
 
 app = FastAPI(
     title="Toko Listrik Bina Harja - AI Service (A26-CS300)",
     version="0.2.1",
-    description="REST API layanan Smart Text-to-Transaction, Guardrails, Asisten Katalog, dan Analisis Sentimen Alat Listrik.",
+    description="REST API layanan Smart Text-to-Transaction, Guardrails, Asisten Katalog (RAG), dan Analisis Sentimen Alat Listrik.",
     lifespan=lifespan,
 )
 
@@ -137,27 +150,6 @@ class SentimentResponse(BaseModel):
     review_text: str
     sentiment: Literal["positif", "negatif"]
     confidence: float
-
-
-def _retrieve_catalog_context(clean_question: str, top_k: int = 5) -> list[dict]:
-    tokens = [t for t in clean_question.split() if len(t) > 1]
-    scored: list[tuple[int, dict]] = []
-    for product in CATALOG_CACHE:
-        haystack = " ".join(
-            [
-                normalize_text(product.get("canonical_name", "")),
-                normalize_text(product.get("category", "")),
-                normalize_text(product.get("brand", "")),
-                normalize_text(product.get("product_type", "")),
-                " ".join(normalize_text(a) for a in product.get("aliases", [])),
-            ]
-        )
-        score = sum(1 for tok in tokens if tok in haystack)
-        if score > 0:
-            scored.append((score, product))
-
-    scored.sort(key=lambda x: (-x[0], sku_to_backend_product_id(x[1].get("product_id", ""))))
-    return [item[1] for item in scored[:top_k]]
 
 
 @app.get("/health")
@@ -261,8 +253,13 @@ def ask_catalog(payload: CatalogAskRequest):
             fallback_to_manual=False,
         )
 
-    matched = _retrieve_catalog_context(clean_q, top_k=5)
-    if not matched:
+    engine = _get_rag_engine()
+    rag_out = engine.generate_answer(clean_q, top_k=5)
+    retrieved = rag_out.get("retrieved_items", [])
+
+    # Jika tidak ada produk yang cukup relevan (skor sangat rendah / kosong), tolak sopan sebagai out_of_scope
+    top_score = max((float(it.get("score", 0.0)) for it in retrieved), default=0.0)
+    if not retrieved or top_score <= 0.0:
         return CatalogAskResponse(
             status="out_of_scope",
             answer="Maaf, pertanyaan tersebut di luar konteks produk alat listrik Toko Listrik Bina Harja.",
@@ -270,15 +267,25 @@ def ask_catalog(payload: CatalogAskRequest):
             fallback_to_manual=False,
         )
 
-    ringkasan = "; ".join(
-        f"{p['canonical_name']} ({p['product_id']}, kategori {p['category']}, harga Rp{p['price']})"
-        for p in matched
-    )
+    matched_products: list[dict] = []
+    for it in retrieved:
+        sku = it.get("sku")
+        matched_full = next(
+            (p for p in CATALOG_CACHE if str(p.get("product_id", "")).upper() == str(sku).upper()),
+            None,
+        )
+        if matched_full:
+            merged = dict(matched_full)
+            merged["retrieval_score"] = it.get("score")
+            matched_products.append(merged)
+        else:
+            matched_products.append(it)
+
     return CatalogAskResponse(
         status="answered",
-        answer=f"Informasi produk terkait di Toko Listrik Bina Harja: {ringkasan}.",
-        matched_products=matched,
-        fallback_to_manual=False,
+        answer=rag_out["answer"],
+        matched_products=matched_products,
+        fallback_to_manual=bool(rag_out.get("fallback_to_manual", False)),
     )
 
 

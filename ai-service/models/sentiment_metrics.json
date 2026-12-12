@@ -1,5 +1,7 @@
 {
   "model": "TF-IDF + LogisticRegression (Sentiment 2-Class)",
-  "accuracy": 0.6,
-  "f1_score": 0.5
+  "num_samples": 44,
+  "accuracy": 0.6364,
+  "f1_score": 0.5,
+  "cv_5fold_f1_macro": 0.5832
 }
