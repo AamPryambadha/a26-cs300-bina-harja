@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -14,8 +17,10 @@ class CatalogRAGEngine:
     def __init__(
         self,
         catalog_path: str | Path = "data/processed/catalog_master.json",
+        gemini_model: str = "gemini-3.5-flash-lite",
     ) -> None:
         self.catalog_path = Path(catalog_path)
+        self.gemini_model = os.getenv("GEMINI_MODEL", gemini_model)
         self.items: list[dict[str, Any]] = self._normalize_items(self._load_catalog())
         self.documents: list[str] = [self._to_document(item) for item in self.items]
         self.vectorizer = TfidfVectorizer(ngram_range=(1, 2), lowercase=True)
@@ -54,8 +59,11 @@ class CatalogRAGEngine:
             raw_pid = item.get("product_id")
             raw_sku = item.get("sku")
 
-            # Tangani kasus di mana `product_id` berisi kode SKU seperti "P0001"
-            if (raw_sku is None or str(raw_sku).strip() == "") and isinstance(raw_pid, str) and re.match(r"^P\d+$", raw_pid.strip(), re.IGNORECASE):
+            if (
+                (raw_sku is None or str(raw_sku).strip() == "")
+                and isinstance(raw_pid, str)
+                and re.match(r"^P\d+$", raw_pid.strip(), re.IGNORECASE)
+            ):
                 sku = raw_pid.strip().upper()
                 digits = re.sub(r"\D", "", sku)
                 product_id: int | str = int(digits) if digits else idx
@@ -70,7 +78,7 @@ class CatalogRAGEngine:
 
             name = cls._first_str(
                 item,
-                ("name", "product_name", "title", "item_name", "nama_produk"),
+                ("canonical_name", "name", "product_name", "title", "item_name", "nama_produk"),
                 f"Produk {sku}",
             )
             category = cls._first_str(
@@ -78,11 +86,7 @@ class CatalogRAGEngine:
                 ("category", "product_category", "kategori"),
                 "Umum",
             )
-            brand = cls._first_str(
-                item,
-                ("brand", "merek"),
-                "-",
-            )
+            brand = cls._first_str(item, ("brand", "merek"), "-")
             price = item.get("price")
             if price is None or str(price).strip() == "":
                 price = item.get("unit_price") or item.get("harga") or 0
@@ -129,23 +133,75 @@ class CatalogRAGEngine:
             results.append(item)
         return results
 
+    def _generate_with_gemini(self, question: str, retrieved: list[dict[str, Any]]) -> str | None:
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if not api_key:
+            return None
+
+        context_lines = [
+            f"- [{it['sku']}] {it['name']} | Kategori: {it['category']} | Merek: {it['brand']} | Harga: Rp{it['price']}"
+            for it in retrieved
+        ]
+        prompt = (
+            "Anda adalah asisten kasir & katalog resmi Toko Listrik Bina Harja.\n"
+            "Jawab pertanyaan pelanggan secara singkat, sopan, dan akurat dalam Bahasa Indonesia "
+            "HANYA berdasarkan data konteks katalog berikut (jangan mengarang produk atau harga di luar konteks):\n"
+            f"{chr(10).join(context_lines)}\n\n"
+            f"Pertanyaan pelanggan: {question}"
+        )
+
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.gemini_model}:generateContent?key={api_key}"
+        )
+        payload = json.dumps({
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 256},
+        }).encode("utf-8")
+
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            candidates = body.get("candidates") or []
+            if not candidates:
+                return None
+            parts = ((candidates[0].get("content") or {}).get("parts")) or []
+            text = "".join(p.get("text", "") for p in parts).strip()
+            return text or None
+        except (urllib.error.URLError, TimeoutError, Exception):
+            return None
+
     def generate_answer(self, question: str, top_k: int = 3) -> dict[str, Any]:
         retrieved = self.retrieve(question, top_k=top_k)
         if not retrieved:
             return {
                 "answer": "Maaf, data katalog produk belum tersedia saat ini.",
                 "retrieved_items": [],
+                "generation_source": "local_fallback",
                 "fallback_to_manual": True,
             }
 
-        lines = ["Berdasarkan katalog Toko Listrik Bina Harja, produk yang paling relevan:"]
-        for item in retrieved:
-            lines.append(
-                f"- [{item['sku']}] {item['name']} (Kategori: {item['category']}, Harga: Rp{item['price']})"
-            )
+        llm_answer = self._generate_with_gemini(question, retrieved)
+        if llm_answer:
+            answer_text = llm_answer
+            source = f"gemini:{self.gemini_model}"
+        else:
+            lines = ["Berdasarkan katalog Toko Listrik Bina Harja, produk yang paling relevan:"]
+            for item in retrieved:
+                lines.append(
+                    f"- [{item['sku']}] {item['name']} (Kategori: {item['category']}, Harga: Rp{item['price']})"
+                )
+            answer_text = "\n".join(lines)
+            source = "local_rag_template"
 
         return {
-            "answer": "\n".join(lines),
+            "answer": answer_text,
             "retrieved_items": [
                 {
                     "product_id": it["product_id"],
@@ -156,5 +212,6 @@ class CatalogRAGEngine:
                 }
                 for it in retrieved
             ],
+            "generation_source": source,
             "fallback_to_manual": False,
         }
