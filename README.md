@@ -1,51 +1,220 @@
-# a26-cs300-bina-harja
-Capstone Project A26-CS300 - Sistem Pencatatan Transaksi dan Inventaris Pintar Berbasis AI dan Analisis Data untuk Optimalisasi Restok Toko Listrik Bina Harja
+# API Contract — AI Service (A26-CS300: Toko Listrik Bina Harja)
 
-Gen AI – Smart Text-to-Transaction (PJ: Najib Alfa Rojaya)
-0. Data
+Dokumen ini menyelaraskan format komunikasi layanan **AI Service (FastAPI)** dengan kesepakatan data tim dan kontrak API **Backend (Express.js)**, **Frontend (Vite/React)**, serta **Data Science** pada proyek **A26-CS300**.
 
-bina_harja_dataset.csv berisi data penjualan/stok (14.620 baris, 20 produk, 2022-01-01 s.d. 2024-01-01), bukan teks berlabel. Karena itu dataset intent dibuat sintetis (make_dataset.py) dari 20 nama produk tersebut: variasi alias, singkatan (rb, w), angka dalam kata, huruf kapital, dan typo ringan.
+## 1. Informasi Dasar & Penyelarasan Rute
+- **AI Service Base URL (Lokal):** `http://127.0.0.1:8000`
+- **Swagger / OpenAPI Docs (AI Service):** `http://127.0.0.1:8000/docs`
+- **Backend Base URL (Lokal / Produksi):** `http://localhost:5000/api/v1` (proxy/integrasi ke `/ai/parse-transaction`, `/ai/ask-catalog`, dan `/ai/analyze-sentiment`)
+- **Format Request & Response:** `application/json` (UTF-8), seluruh *key* menggunakan `snake_case`.
 
-5 intent: tambah_item, hapus_item, cek_stok, cek_harga, bayar
-Train: 3.606 kalimat (template set A). Test: 377 kalimat dengan struktur kalimat berbeda (template set B) dan tidak ada yang sama persis dengan train.
-Keterbatasan: data sintetis, bukan ucapan kasir asli. Distribusi kelas sengaja dibuat tidak seimbang. Test set sebaiknya diganti/ditambah kalimat tulisan manual tim.
-1. Pemeriksaan data tidak seimbang
-Intent	Jumlah (train)
-tambah_item	1596
-cek_harga	849
-cek_stok	666
-bayar	346
-hapus_item	149
+## 2. Konvensi Pemetaan Produk & Batas Cakupan Data
+- Pemetaan produk memakai 20 SKU kanonikal: `sku` (`P0001`–`P0020`) dan `product_id` bertipe `integer` (`1–20`) sesuai urutan *seeding* database Backend dan keluaran pasca-pemrosesan Data Science.
+- Nilai uang dan kuantitas menggunakan bilangan bulat (`integer`) tanpa pemisah ribuan/simbol mata uang.
+- Field khusus ekstraksi/operasional AI (`raw_text`, `payment_method`, `confidence`, `needs_review`, `warning_message`) dikelola oleh AI Service / Backend dan tidak dicampur ke dalam JSON keluaran pasca-pemrosesan Data Science.
+- Mutasi stok persisten, pencatatan transaksi final, dan validasi stok tidak minus ditangani oleh **Backend (Express.js)** setelah konfirmasi pengguna.
+- Saat *input* kurang lengkap (`incomplete`), *out of scope* (`out_of_scope`), atau layanan AI mengalami gangguan/latensi/batas kuota, respons menyertakan `fallback_to_manual: true` agar kasir dapat memakai form manual.
 
-Rasio kelas terbesar : terkecil = 10,7 : 1. Grafik: class_distribution.png. Penanganan yang dibandingkan: tanpa penanganan, class_weight=balanced, dan random oversampling (hanya pada data latih, dilakukan setelah pemisahan validasi/test agar tidak bocor).
+## 3. Endpoint AI Service
 
-2. Preprocessing dan model awal
+### 3.1 `GET /health`
+Memeriksa status aktif layanan AI dan jumlah item katalog yang termuat.
 
-Preprocessing (clean() di train_intent.py): lowercase, "100rb/20.000" menjadi angka, angka kata ("dua") menjadi digit, normalisasi singkatan (watt→w, batre→baterai, dll.), hapus simbol. Fitur: TF-IDF kata (1-2 gram) + TF-IDF karakter (2-5 gram, tahan typo). 5 intent (syarat minimal 4 terpenuhi).
+**Response (`200 OK`):**
+```json
+{
+  "status": "ok",
+  "service": "bina-harja-ai-service",
+  "version": "0.2.1",
+  "catalog_items_loaded": 20
+}
 
-3. Perbandingan model (validasi 20% dari train, metrik sama)
-Model	Acc	Macro-F1	F1 hapus_item
-LR tanpa penanganan	0,9958	0,9914	0,9655
-LR + class_weight	0,9972	0,9925	0,9655
-LR + oversampling	0,9986	0,9963	0,9831
-LinearSVC + class_weight	0,9972	0,9925	0,9655
-ComplementNB	0,9945	0,9907	0,9655
+```
 
-Model terbaik: LR + oversampling (Macro-F1 tertinggi dan terbaik pada kelas minoritas). Selisih antar model kecil karena validasi memakai template yang sama dengan train, jadi skor ini terlalu optimis. Pemilihan model sebaiknya dibaca bersama hasil test di bawah.
+### 3.2 `GET /api/v1/ai/catalog`
 
-7. Hasil uji (test, template berbeda) – dijalankan sekali
+Mengambil daftar 20 produk kanonikal (`P0001`–`P0020`) beserta harga, kategori, merek, dan *aliases* dari `catalog_master.json`.
 
-Accuracy 0,891, Macro-F1 0,861.
+**Response (`200 OK`):**
 
-Intent	Precision	Recall	F1	n
-bayar	1,000	0,674	0,806	43
-cek_harga	0,989	0,989	0,989	90
-cek_stok	1,000	0,671	0,803	70
-hapus_item	0,765	0,867	0,812	15
-tambah_item	0,814	0,994	0,895	159
+```json
+{
+  "total": 20,
+  "items": [
+    {
+      "product_id": "P0001",
+      "canonical_name": "Philip LED 3W",
+      "category": "Lampu",
+      "brand": "Philip",
+      "product_type": "LED 3W",
+      "price": 32500,
+      "aliases": ["philip led 3w", "lampu led 3w", "led 3w"]
+    }
+  ]
+}
 
-Confusion matrix: confusion_matrix.png. Daftar salah prediksi: test_errors.csv. Analisis: 33 dari 41 kesalahan adalah cek_stok/bayar yang diprediksi tambah_item. Penyebabnya kosakata baru yang tidak ada di data latih ("kosong", "lunasin", "uangnya"). Model belum paham makna, baru mengenali pola kata. Perbaikan: tambah variasi kata dan data kasir asli (tugas no. 6).
+```
 
-Status
-[x] No. 1 imbalance, No. 2 model awal, No. 3 perbandingan, No. 7 uji (versi awal)
-[ ] No. 4 model sentimen (butuh dataset ulasan), No. 5 REST API, No. 6 peningkatan (augmentasi/tuning)
+### 3.3 `POST /api/v1/ai/parse-transaction`
+
+Mengekstrak teks catatan kasir menjadi draf transaksi terstruktur, mendeteksi kuantitas yang belum lengkap (`incomplete`), atau menolak input di luar konteks usaha (`out_of_scope`).
+
+**Request Body (`application/json`):**
+
+```json
+{
+  "raw_text": "jual 2 Philip LED 3W dan 5 Broco Plafon, bayar QRIS",
+  "store_context": {
+    "merchant_name": "Toko Listrik Bina Harja",
+    "allowed_payment_methods": ["Tunai", "QRIS"]
+  }
+}
+
+```
+
+**Aturan Field & Flag Penting:**
+
+* `product_id`: `integer` (`1–20`) untuk konsumsi langsung Backend / database.
+* `sku`: `string` (`P0001–P0020`) sesuai katalog kanonikal.
+* `confidence`: `number` (`0.0–1.0`); jika `< 0.80`, maka `needs_review: true` dan `warning_message` diisi peringatan verifikasi kasir.
+* `total_amount`: `integer` penjumlahan `subtotal` seluruh item jika semua `quantity` valid; bernilai `null` jika ada item dengan `quantity: null` (`status: "incomplete"`).
+
+**Response — Berhasil & Lengkap (`200 OK`, `status: "parsed"`):**
+
+```json
+{
+  "status": "parsed",
+  "is_complete": true,
+  "needs_confirmation": true,
+  "message": "Berhasil mengekstrak draf transaksi. Silakan periksa sebelum disimpan.",
+  "data": {
+    "transaction_type": "sale",
+    "payment_method": "QRIS",
+    "items": [
+      {
+        "raw_item_text": "2 philip led 3w",
+        "product_id": 1,
+        "sku": "P0001",
+        "canonical_product_name": "Philip LED 3W",
+        "category": "Lampu",
+        "quantity": 2,
+        "unit_price": 32500,
+        "subtotal": 65000,
+        "confidence": 0.92,
+        "needs_review": false,
+        "warning_message": null
+      }
+    ],
+    "total_amount": 65000
+  },
+  "missing_fields": [],
+  "fallback_to_manual": false
+}
+
+```
+
+**Response — Informasi Kurang Lengkap (`200 OK`, `status: "incomplete"`):**
+
+```json
+{
+  "status": "incomplete",
+  "is_complete": false,
+  "needs_confirmation": true,
+  "message": "Jumlah barang belum lengkap. Mohon lengkapi kuantitas sebelum transaksi disimpan.",
+  "data": {
+    "transaction_type": "sale",
+    "payment_method": "Tunai",
+    "items": [
+      {
+        "raw_item_text": "saklar tanam",
+        "product_id": 8,
+        "sku": "P0008",
+        "canonical_product_name": "Bright-G Saklar Tanam 1",
+        "category": "Saklar",
+        "quantity": null,
+        "unit_price": 10000,
+        "subtotal": null,
+        "confidence": 0.65,
+        "needs_review": true,
+        "warning_message": "Perlu verifikasi kasir: kecocokan nama produk atau jumlah di bawah ambang batas 0.80."
+      }
+    ],
+    "total_amount": null
+  },
+  "missing_fields": ["items[0].quantity"],
+  "fallback_to_manual": true
+}
+
+```
+
+**Response — Di Luar Konteks Usaha (`200 OK`, `status: "out_of_scope"`):**
+
+```json
+{
+  "status": "out_of_scope",
+  "is_complete": false,
+  "needs_confirmation": false,
+  "message": "Maaf, produk tidak dikenali dalam katalog Toko Listrik Bina Harja atau input di luar konteks transaksi.",
+  "data": null,
+  "missing_fields": [],
+  "fallback_to_manual": true
+}
+
+```
+
+### 3.4 `POST /api/v1/ai/ask-catalog`
+
+Menjawab pertanyaan seputar katalog, kategori, merek, dan harga produk berdasarkan `catalog_master.json`.
+
+**Request Body (`application/json`):**
+
+```json
+{
+  "question": "Ada lampu LED apa saja dan berapa harganya?"
+}
+
+```
+
+**Response (`200 OK`):**
+
+```json
+{
+  "status": "answered",
+  "answer": "Informasi produk terkait di Toko Listrik Bina Harja: Philip LED 3W (P0001, kategori Lampu, harga Rp32500); Philip ESSENTIAL 14W (P0002, kategori Lampu, harga Rp65000).",
+  "matched_products": [],
+  "fallback_to_manual": false
+}
+
+```
+
+### 3.5 `POST /api/v1/ai/analyze-sentiment`
+
+Mengklasifikasikan sentimen ulasan atau masukan pelanggan ke dalam 2 kelas (`"positif"` atau `"negatif"`) menggunakan model `sentiment_classifier.joblib`.
+
+**Request Body (`application/json`):**
+
+```json
+{
+  "review_text": "Lampu LED terang banget dan pelayanan kasir ramah"
+}
+
+```
+
+**Response (`200 OK`):**
+
+```json
+{
+  "status": "analyzed",
+  "review_text": "Lampu LED terang banget dan pelayanan kasir ramah",
+  "sentiment": "positif",
+  "confidence": 0.61
+}
+
+```
+
+## 4. Status HTTP & Penanganan Error / Fallback
+
+* `200 OK`: Permintaan diproses dengan status domain (`parsed`, `incomplete`, `out_of_scope`, `answered`, atau `analyzed`).
+* `400 Bad Request` / `422 Unprocessable Entity`: Input kosong/tidak valid atau gagal validasi skema.
+* `503 Service Unavailable`: Artefak model (seperti `sentiment_classifier.joblib`) belum tersedia/belum dilatih; layanan tidak mengembalikan data palsu.
+* `429 Too Many Requests` / `500` / `502`: Gangguan layanan AI atau batas kuota; Backend/Frontend mengarahkan pengguna ke form manual (`fallback_to_manual: true`).
